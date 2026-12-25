@@ -46,23 +46,28 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Fixed Memory Use:** VRAM and pinned RAM are both taken at startup. Every kernel path runs once before the server reports ready, and the allocator refuses anything after that, so a long conversation cannot run out of memory halfway.
 - **`Q4_0` at 4.25 bits per value:** the scale of each 32-value group is an 8-bit float instead of a 32-bit one. `--kv q8q4` keeps the 40 sliding-window passes at `Q8_0` and uses `Q4_0` only for the 8 global ones, which set the size of the cache.
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Only 8 multi-token kernels spill 4-156 bytes, which measured faster than any spill-free variant. (Native `sm_61` CUBIN + `compute_61` PTX embedded directly inside `neutrino2.exe`.)
+- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Only 10 multi-token kernels spill, 4–24 bytes each. (Native `sm_61` CUBIN + `compute_61` PTX embedded directly inside `neutrino2.exe`.)
 - **Every Rounding Is Written Out:** compiled with `--fmad=false`, so `a * b + c` rounds twice unless the source says `__fmaf_rn`. Otherwise the compiler could fuse it in the kernel for one token and not in the one for eight, and the same prompt would give different logits depending on how it was split.
 - **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are quantized to `int8x4` once, then shared by all experts. The state hash is written for the 16-bit multiply and bit-field instructions Pascal has. A decoded word is rotated and negated by a single `prmt`, whose selector comes from a 64-entry shared-memory table.
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
-- **Batched Prefill (`--prefill-chunk`, default 256 tokens per pass):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
-  - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 4 rows x 8 tokens from inputs staged in shared memory, so one load feeds 16 FMAs.
-  - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 16 tokens, after which a token costs one `__dp4a` per 4 weights.
+- **Batched Prefill (`--prefill-chunk`, default 512 tokens per pass, about 1,000 while VRAM set aside for K/V in RAM is idle):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
+  - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 2–4 rows for 7–13 tokens at once, from inputs staged in shared memory, so that each load feeds many FMAs.
+  - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 32 tokens, and 2 or 4 rows share each load of a token's input.
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value. Batches of 2–8 tokens read the cache once, too.
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
-  - The chunk buffers take ~0.44 MiB per token, because buffers that are never in use at the same time share memory. The chunk is halved automatically when they would push weights out of VRAM.
+  - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. The chunk is halved automatically when they would push weights out of VRAM.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM. When the last 6 tokens already occurred in the conversation, what followed them there is proposed instead, without using the drafter: on a GTX 1060, returning an edited file runs at 90 tok/s and quoting a log at 85.
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
   - *Rewinding:* besides the K/V, the model has short-conv states and 1,024-token attention rings that exist only for the last token. The server copies them to RAM (`--checkpoints`, 94 MiB each at `Q8_0` with the drafter) at the end of the system messages and of the last two prompts. A new chat, a retry, an edited message, or a reply that comes back changed goes on from the nearest one.
   - *On disk* (`--cache-dir <dir>`, off by default). The server saves system messages, conversations it is about to replace and, during long requests, progress about every 25 seconds of reading or decoding. Checkpoints with the same beginning share its K/V rows. Give each server its own directory and enough space for the rows and a replacement checkpoint. `--cache-size` limits the total, evicting old conversations before system messages. The files are private and checksummed. They contain **unencrypted conversation tokens**.
   - *After an error or restart*, retry with the same prompt, sampling settings, seed, tools, schemas, stop strings and token limit. The server replays any saved unfinished reply from the beginning, then continues it. Discard any partial stream from the first attempt. Each saved reply can be resumed once. If the client disconnected, a retry starts a fresh reply.
+- **Pictures (`--vision <file>`):** Neutrino-2 was made from Inkling-2-Mini and still understands the output of that model's vision transformer, although it is released without one. `tools/fetch_vision.py` downloads the encoder (607 MiB) from [the original](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
+  - *No VRAM:* pictures are encoded in the chunk buffers, which are idle until the prompt is read. The weights are copied from the file one layer at a time. RAM holds them only as file cache, which the system can take back.
+  - *Tokens:* a cell of 40 x 40 pixels is one token. Pictures above `--image-tokens` (default 1,024) are scaled down.
+  - *Time on a GTX 1060:* 640 x 480 pixels (192 tokens) encode in 0.8 s, 972 tokens in 4.5 s. The tokens are then read like text.
+  - *Prompt reuse:* a picture's tokens are numbered by its content, so the prefix cache tells pictures apart, and one that it covers is not encoded again.
 - **The CPU sleeps while the GPU works.** In a laptop both share a cooler. A CPU core that spins makes the GPU reach its temperature limit sooner, where the driver cuts the memory clock from 3.8 to 0.8 GHz.
 - **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
@@ -82,18 +87,18 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Mode | Prefill, 128 tok | Prefill, 2K tok | Token-by-token prefill (`--prefill-chunk 1`) | Decode (pos 128 / 2048) |
 |---|---:|---:|---:|---:|
-| `Q8_0@16K` | 242 tok/s | 246 tok/s | ~46 tok/s | 42.8 / 41.0 tok/s |
-| `Q4_0@32K` | 243 tok/s | 242 tok/s | ~45 tok/s | 41.9 / 39.1 tok/s |
+| `Q8_0@16K` | 327 tok/s | 359 tok/s | ~47 tok/s | 44.2 / 42.0 tok/s |
+| `Q4_0@32K` | 326 tok/s | 350 tok/s | ~46 tok/s | 43.0 / 39.7 tok/s |
 
-- **With the drafter** (`--draft`, temperature 0.6, sampling included; plain decoding runs at ~43 tok/s):
+- **With the drafter** (`--draft`, temperature 0.6, sampling included; plain decoding runs at ~44 tok/s):
 
 | Returning an edited file | Quoting a log | JSON | Code, math | Tool call | Chat |
 |---:|---:|---:|---:|---:|---:|
-| 90 tok/s | 85 tok/s | 65 tok/s | 54–55 tok/s | 52 tok/s | 44–55 tok/s |
+| 99 tok/s | 94 tok/s | 71 tok/s | 59–60 tok/s | 53 tok/s | 48–60 tok/s |
 
-- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,677 MiB of VRAM holds the first 42,496 tokens, and 371 MiB of RAM the rest. A 41,771-token prompt took 249 s to read, and its reply decoded at 27.8 tok/s.
+- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,677 MiB of VRAM holds the first 44,288 tokens, and 342 MiB of RAM the rest. A 41,771-token prompt took 193 s to read, and its reply decoded at 28.0 tok/s.
 
-- **Prompt reuse on the same card** (`--cache-dir` on a SATA SSD, 12.2K tokens of system message and tools, 24 tokens of reply; measured before the faster kernels, which read 12.5K tokens in 59 s):
+- **Prompt reuse on the same card** (`--cache-dir` on a SATA SSD, 12.2K tokens of system message and tools, 24 tokens of reply; measured before the faster kernels, which read 12.5K tokens in 39 s):
 
 | Request | Without reuse | With reuse |
 |---|---:|---:|
@@ -106,14 +111,14 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 | Check | Result |
 |---|---|
 | **`T=0` Parity vs Official Fermion CUDA Oracle** | **24 / 24 exact** on the longest oracle prompt for both `FP16@4K` and `Q8@16K` on v1.2.0; full **90 / 90 exact** (`hello`, `capital`, `code`, 30/30 each across `FP16`, `Q8`, `Q4`) verified on v1.0/v1.1 |
-| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); only 8 multi-token kernels spill 4-156 bytes |
+| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); only 10 multi-token kernels spill, 4–24 bytes each |
 | **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **437 / 437 texts with the same token IDs** (code, 15 languages, random mixes of vocabulary and scripts; `src/test_tokenizer.cpp`) |
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
 | **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
-| **Decode Speed (short / pos 128, Q8@16K)** | **157.6 tok/s** on RTX 4070 Ti (v1.2.0); **42.8 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 (pre-Wave-1 kernels) |
-| **Decode Speed (long / pos 2048, Q8@16K)** | **152.4 tok/s** on RTX 4070 Ti (v1.2.0); **41.0 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 |
-| **Prefill Speed (Q8@16K)** | **1,960-1,980 tok/s** (128 tok) / **2,160 tok/s** (2K tok) on RTX 4070 Ti (v1.2.0); **242 tok/s** measured on GTX 1060 6GB |
+| **Decode Speed (short / pos 128, Q8@16K)** | **157.6 tok/s** on RTX 4070 Ti (v1.2.0); **44.2 tok/s** measured on GTX 1060 6GB Mobile |
+| **Decode Speed (long / pos 2048, Q8@16K)** | **152.4 tok/s** on RTX 4070 Ti (v1.2.0); **42.0 tok/s** measured on GTX 1060 6GB Mobile |
+| **Prefill Speed (Q8@16K)** | **1,960-1,980 tok/s** (128 tok) / **2,160 tok/s** (2K tok) on RTX 4070 Ti (v1.2.0); **327 tok/s** (128 tok) / **359 tok/s** (2K tok) measured on GTX 1060 6GB Mobile |
 | **Batched vs token-by-token prefill** | Logits **bit-identical** in `FP16`, `Q8`, `Q4`; 1,100-token prompt (past the 1,024-token window) in chunks of 256, 8 and 1 (`Q8`/`Q4` also 7, 5 and 3, with K/V rows in RAM), and 150 tokens in chunks of 1–9, 100 and 256 |
 
 ---
@@ -145,7 +150,8 @@ python3 -m venv .venv-linux
 
 | Feature | Notes |
 |---|---|
-| Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
+| Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of parts. |
+| Images | With `--vision`, in `user` and `tool` messages, as `image_url` parts with a base64 data URL (PNG, JPEG, WebP, or the first frame of a GIF). The server does not fetch addresses. Without `--vision`, images return 400. |
 | Tool calling | `tools` use the model's native format. The model can only call tools that exist, and the arguments always follow the tool's JSON schema. `tool_choice` can be `auto`, `none`, `required` or a function. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
 | History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the whole cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
 | Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
@@ -162,7 +168,8 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 93 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_kernels.cu` — 115 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_vision.cu`, `src/n2_vision.h` — the picture encoder; `src/image_input.h` — decoding, scaling and token IDs of pictures (tests: `src/test_image_input.cpp`); `src/third_party/` — [stb_image](https://github.com/nothings/stb) and [simplewebp](https://github.com/MikuAuahDark/simplewebp)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
 - `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`

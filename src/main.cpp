@@ -89,7 +89,11 @@ static void print_help() {
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
         "                         Same output, faster; takes ~200 MiB of VRAM\n"
-        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
+        "  --vision <path>        Read pictures, with the encoder of Inkling-2-Mini (tools/fetch_vision.py gets it).\n"
+        "                         It takes no VRAM: its weights are copied from the file when a picture arrives\n"
+        "  --image-tokens <N>     Scale pictures down to this many tokens of 40 x 40 pixels (default: 1024)\n"
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
+        "                         up to 1024 while buffers for K/V in RAM are idle)\n"
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
         "  --no-graph             Disable CUDA Graph capture\n\n"
@@ -234,10 +238,11 @@ int main(int argc, char** argv) {
     try {
         std::string mode = "serve";
         std::string weights_path, tok_path, single_prompt, encode_text;
-        std::string kv_str = "q8", draft_path;
+        std::string kv_str = "q8", draft_path, vision_path;
+        int image_tokens = 1024;
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = 256, kv_vram_rows = -1;
+        int prefill_chunk = 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
@@ -264,9 +269,11 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+            else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+            else if (a == "--image-tokens" && i + 1 < argc) image_tokens = int_arg(a, argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
-            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
@@ -289,6 +296,7 @@ int main(int argc, char** argv) {
         if (checkpoints < 0 || checkpoints > 64) throw std::runtime_error("--checkpoints must be 0-64");
         if (cache_mib < 0) throw std::runtime_error("--cache-size must be 0 or more");
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
+        if (image_tokens < 1) throw std::runtime_error("--image-tokens must be at least 1");
         if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
 
         fs::path exe_dir(get_exe_dir());
@@ -378,7 +386,7 @@ int main(int argc, char** argv) {
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
-        eng.prefill_chunk = prefill_chunk;
+        eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
         eng.kv_vram_rows = kv_vram_rows;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
@@ -389,6 +397,7 @@ int main(int argc, char** argv) {
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
 
         if (!draft_path.empty()) eng.load_drafter(draft_path);
+        if (!vision_path.empty()) eng.load_vision(vision_path, image_tokens);
         eng.warm_up();
         size_t free_vram = 0, total_vram = 0;
         eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
