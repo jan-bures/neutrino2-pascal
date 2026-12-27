@@ -36,6 +36,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include <exception>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -283,6 +284,10 @@ struct HttpServer {
     // Used where a request does not say. max_tokens < 0: as many as the context has room for.
     struct { double temp = 0.6, top_p = 0.95, top_k = 64, max_tokens = -1; json::Value effort; } defaults;
     static constexpr size_t MAX_BODY = 8u << 20;        // far more text than any context holds
+    static constexpr size_t MAX_BODY_VISION = 48u << 20;
+    static constexpr size_t MAX_PICTURES = 256;
+    std::mutex known_mu;
+    std::set<uint64_t> known_pictures;                  // digests of those that could be decoded
 
     static constexpr size_t MAX_HEADER = 64u << 10;
     static constexpr int MAX_CLIENTS = 64;
@@ -387,7 +392,7 @@ struct HttpServer {
 
         if (!header(head, "transfer-encoding").empty()) { cs.error("411 Length Required", "send a Content-Length"); return; }
         const size_t content_len = strtoull(header(head, "content-length").c_str(), nullptr, 10);
-        if (content_len > MAX_BODY) { cs.error("413 Payload Too Large", "request body too large"); return; }
+        if (content_len > (eng.picture_tokens ? MAX_BODY_VISION : MAX_BODY)) { cs.error("413 Payload Too Large", "request body too large"); return; }
         if (body.size() < content_len && !header(head, "expect").empty()) cs.send_all("HTTP/1.1 100 Continue\r\n\r\n");
         while (body.size() < content_len) {
             const int n = (int)recv(cs.s, buf, sizeof(buf), 0);
@@ -412,7 +417,8 @@ struct HttpServer {
             const std::string ctx = std::to_string(eng.max_seq);
             cs.respond("200 OK", "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\","
-                "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + "}]}");
+                "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + ",\"architecture\":{\"input_modalities\":[\"text\"" +
+                (eng.picture_tokens ? ",\"image\"" : "") + "],\"output_modalities\":[\"text\"]}}]}");
         } else if (method == "POST" && path == "/v1/chat/completions") {
             bool response_started = false;      // the SSE headers are out: an error can only be reported as an event
             try {
@@ -429,6 +435,18 @@ struct HttpServer {
         } else {
             cs.respond("404 Not Found", "application/json", "{\"error\":\"not found\"}");
         }
+    }
+
+    // Damaged pictures are to be found before the reply starts. Those of earlier turns come again with every request: they are decoded only if
+    // the prefix cache no longer covers them.
+    const image::Picture& add_picture(image::Album& album, const std::string& url) {
+        image::Picture p = image::Picture::from_url(url, eng.picture_tokens, cache.store ? eng.vision->cache_key() : 0);
+        { std::lock_guard<std::mutex> lock(known_mu); if (known_pictures.count(p.digest)) return album.add(std::move(p)); }
+        p.decode();
+        if (album.pictures.size() >= 8) std::vector<uint8_t>().swap(p.rgb);     // many new ones at once: decode the later ones again when needed
+        std::lock_guard<std::mutex> lock(known_mu);
+        known_pictures.insert(p.digest);
+        return album.add(std::move(p));
     }
 
     void handle_chat_completion(Client& cs, const std::string& body, bool& response_started) {
@@ -520,6 +538,8 @@ struct HttpServer {
 
         std::string prompt_str;
         size_t system_end = 0;
+        std::vector<const std::string*> image_urls;
+        if (eng.picture_tokens) opts.images = &image_urls;
         try {
             prompt_str = chat::render(*messages, tools, opts, &system_end);
         } catch (const chat::TemplateError& e) {
@@ -528,7 +548,19 @@ struct HttpServer {
         }
         auto prompt_ids = tok.encode(prompt_str.substr(0, system_end));     // ends with a special token, so the halves do not interact
         const size_t system_ids = prompt_ids.size();
-        for (uint32_t id : tok.encode(prompt_str.substr(system_end))) prompt_ids.push_back(id);
+        image::Album album;
+        try {
+            if (image_urls.size() > MAX_PICTURES) throw image::Error("more than " + std::to_string(MAX_PICTURES) + " images");
+            size_t next_image = 0;
+            for (uint32_t id : tok.encode(prompt_str.substr(system_end))) {
+                if (id != Neutrino2Tokenizer::IMAGE_ID) { prompt_ids.push_back(id); continue; }
+                const image::Picture& p = add_picture(album, *image_urls.at(next_image++));
+                for (int i = 0; i < p.tokens(); ++i) prompt_ids.push_back(p.first_id + (uint32_t)i);
+            }
+        } catch (const image::Error& e) {
+            cs.error("400 Bad Request", e.what());
+            return;
+        }
         if (prompt_ids.empty()) { cs.error("400 Bad Request", "empty prompt"); return; }
         if ((int)prompt_ids.size() >= eng.max_seq) {
             cs.error("400 Bad Request",
@@ -545,11 +577,17 @@ struct HttpServer {
         do { if (cs.closed() || stopping) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
         if (stopping) return;
         eng.gpu.make_current();
+        eng.album = &album;
         // A failed forward may have changed the rings. Only a saved state is trustworthy now.
-        struct DropCacheOnError {
+        struct Request {
             Neutrino2Engine& e; std::unique_lock<std::timed_mutex>& lock; int before = std::uncaught_exceptions();
-            ~DropCacheOnError() { if (lock.owns_lock() && std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
-        } drop_cache_on_error{ eng, lock };
+            void release() { e.album = nullptr; lock.unlock(); }
+            ~Request() {
+                if (!lock.owns_lock()) return;
+                if (std::uncaught_exceptions() > before) e.kv_tokens.clear();
+                release();
+            }
+        } request{ eng, lock };
 
         std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
@@ -624,11 +662,8 @@ struct HttpServer {
             mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
             mix(seeded); if (seeded) mix(seed);
             mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
-            for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
-                const auto* v = req.find(name);
-                const std::string s = v ? json::dump(*v, true) : "";
-                hash.update(s.c_str(), s.size() + 1);
-            }
+            const auto options = ReplyRules::replay_options(req);
+            hash.update(options.data(), options.size());
             key = hash.finish();
         }
 
@@ -685,6 +720,7 @@ struct HttpServer {
         emit_text("content", u8_content.flush());
         emit_text("reasoning_content", u8_reasoning.flush());
         cache.finish(dec, cur_tok, false);
+        request.release();      // let another request use the engine during the final socket write
         if (!calls.empty() && std::string(finish) == "stop") finish = "tool_calls";
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
@@ -709,7 +745,6 @@ struct HttpServer {
                        ",\"model\":\"neutrino-2\",\"choices\":[],\"usage\":" + usage + "}\n\n";
             }
             fin += "data: [DONE]\n\n";
-            lock.unlock();
             send_event(fin);
         } else {
             std::string msg = "{\"role\":\"assistant\",\"content\":";
@@ -728,7 +763,6 @@ struct HttpServer {
             std::string out = "{\"id\":\"" + resp_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
                               ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"message\":" + msg +
                               ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
-            lock.unlock();      // a slow client must not hold up the next request
             cs.respond("200 OK", "application/json", out);
         }
     }
