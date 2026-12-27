@@ -18,7 +18,9 @@ static constexpr int SEND_FLAGS = 0;
 #include <unistd.h>
 #include <signal.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/time.h>
+#include <fcntl.h>
 using NetSocket = int;
 static constexpr NetSocket BAD_SOCKET = -1;
 static inline void close_net_socket(NetSocket s) { close(s); }
@@ -26,6 +28,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #endif
 #include "n2_engine.h"
 #include "n2_prefix_cache.h"
+#include "slot_queue.h"
 #include "state_store.h"
 #include "bpe_tokenizer.h"
 #include <atomic>
@@ -36,6 +39,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include <exception>
 #include <mutex>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -106,7 +110,7 @@ static const char* EMBEDDED_WEB_UI = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Neutrino-2 · GTX 1060 Pascal Edition</title>
+<title>Neutrino-2</title>
 <style>
 :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --user:#1f6feb; --think:#1c2128; }
 * { box-sizing:border-box; margin:0; padding:0; }
@@ -164,7 +168,7 @@ textarea:focus { outline:none; border-color:var(--accent); }
     <textarea id="prompt" rows="1" placeholder="Ask Neutrino-2 anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <button id="send">Send</button>
   </div>
-  <div class="credit">Powered by Neutrino, Fermion Research · Pascal (sm_61) Standalone Engine · OpenAI API at /v1/chat/completions</div>
+  <div class="credit">Powered by Neutrino, Fermion Research · OpenAI API at /v1/chat/completions</div>
 </footer>
 <script>
 const chat = document.getElementById('chat');
@@ -278,29 +282,78 @@ struct HttpServer {
     Neutrino2Engine& eng;
     Neutrino2Tokenizer& tok;
     PrefixCache& cache;
-    std::timed_mutex mu;             // held by the request that uses the engine
+    using Caches = std::vector<std::unique_ptr<PrefixCache>>;
+    const Caches& slots;
+    const uint64_t resident;
+    SlotQueue queue;
+    HttpServer(Neutrino2Tokenizer& t, const Caches& all, uint64_t bytes)
+        : eng(all.at(0)->eng), tok(t), cache(*all[0]), slots(all), resident(bytes), queue(all.size()) {}
     int port = 8080;
     // Used where a request does not say. max_tokens < 0: as many as the context has room for.
     struct { double temp = 0.6, top_p = 0.95, top_k = 64, max_tokens = -1; json::Value effort; } defaults;
     static constexpr size_t MAX_BODY = 8u << 20;        // far more text than any context holds
+    static constexpr size_t MAX_BODY_VISION = 48u << 20;
+    static constexpr size_t MAX_PICTURES = 256;
+    std::mutex known_mu;
+    std::set<uint64_t> known_pictures;                  // digests of those that could be decoded
 
     static constexpr size_t MAX_HEADER = 64u << 10;
     static constexpr int MAX_CLIENTS = 64;
     static constexpr int TIMEOUT_S = 30;        // a client that neither sends nor reads for this long is dropped
     std::atomic<int> clients{ 0 };
     std::atomic<bool> stopping{ false };
+    // The console/signal handler only sets a flag. The listening thread drains
+    // clients and destroys the sessions on the thread that initialized CUDA.
+    static inline std::atomic<bool> shutdown_requested{ false };
 
     struct Client {
         NetSocket s;
+        bool interruptible = false;
         std::string cors;       // CORS header line, for pages served from this machine
         explicit Client(NetSocket sock) : s(sock) {}
         Client(const Client&) = delete;
         ~Client() { close_net_socket(s); }
 
+        // On Windows, shutdown from the listener does not reliably cancel
+        // another thread's blocking recv. Only wait if the socket would block.
+        void allow_stop() {
+#ifdef _WIN32
+            u_long yes = 1;
+            if (ioctlsocket(s, FIONBIO, &yes) != 0)
+#else
+            const int flags = fcntl(s, F_GETFL, 0);
+            if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) != 0)
+#endif
+                throw std::runtime_error("cannot make client socket nonblocking");
+            interruptible = true;
+        }
+        template<class Op>
+        int transfer(bool writing, Op op) const {
+            int n = op();
+            if (n >= 0 || !interruptible) return n;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(TIMEOUT_S);
+            while (n < 0 && !shutdown_requested && std::chrono::steady_clock::now() < until) {
+#ifdef _WIN32
+                if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
+                WSAPOLLFD p{ s, short(writing ? POLLWRNORM : POLLRDNORM), 0 };
+                if (WSAPoll(&p, 1, 100) < 0) return -1;
+#else
+                if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
+                pollfd p{ s, short(writing ? POLLOUT : POLLIN), 0 };
+                if (poll(&p, 1, 100) < 0 && errno != EINTR) return -1;
+#endif
+                n = op();
+            }
+            return n;
+        }
+        int read(char* buf, int len) const {
+            return transfer(false, [&] { return (int)recv(s, buf, len, 0); });
+        }
         bool send_all(const std::string& data) const {
             size_t sent = 0;
             while (sent < data.size()) {
-                int n = (int)send(s, data.data() + sent, (int)std::min<size_t>(data.size() - sent, 65536), SEND_FLAGS);
+                const int bytes = (int)std::min<size_t>(data.size() - sent, 65536);
+                int n = transfer(true, [&] { return (int)send(s, data.data() + sent, bytes, SEND_FLAGS); });
                 if (n <= 0) return false;
                 sent += (size_t)n;
             }
@@ -364,7 +417,7 @@ struct HttpServer {
         size_t head_end;
         while ((head_end = head.find("\r\n\r\n")) == std::string::npos) {
             if (head.size() > MAX_HEADER) { cs.error("431 Request Header Fields Too Large", "request headers too large"); return; }
-            const int n = (int)recv(cs.s, buf, sizeof(buf), 0);
+            const int n = cs.read(buf, sizeof(buf));
             if (n <= 0) return;
             head.append(buf, (size_t)n);
         }
@@ -387,10 +440,10 @@ struct HttpServer {
 
         if (!header(head, "transfer-encoding").empty()) { cs.error("411 Length Required", "send a Content-Length"); return; }
         const size_t content_len = strtoull(header(head, "content-length").c_str(), nullptr, 10);
-        if (content_len > MAX_BODY) { cs.error("413 Payload Too Large", "request body too large"); return; }
+        if (content_len > (eng.picture_tokens ? MAX_BODY_VISION : MAX_BODY)) { cs.error("413 Payload Too Large", "request body too large"); return; }
         if (body.size() < content_len && !header(head, "expect").empty()) cs.send_all("HTTP/1.1 100 Continue\r\n\r\n");
         while (body.size() < content_len) {
-            const int n = (int)recv(cs.s, buf, sizeof(buf), 0);
+            const int n = cs.read(buf, sizeof(buf));
             if (n <= 0) return;
             body.append(buf, (size_t)n);
         }
@@ -402,37 +455,54 @@ struct HttpServer {
             cs.respond("200 OK", "text/html; charset=utf-8", EMBEDDED_WEB_UI);
         } else if (method == "GET" && path == "/health") {
             const auto& info = eng.gpu.info;
+            const auto counts = queue.counts();
             char mem[128];
-            snprintf(mem, sizeof(mem), "\"sm\":\"sm_%d%d\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.cc_major, info.cc_minor,
-                     eng.gpu.vram_allocated / 1048576.0, info.total_vram / 1048576.0);
+            snprintf(mem, sizeof(mem), "\"sm\":\"%s\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.arch().c_str(),
+                     resident / 1048576.0, info.total_vram / 1048576.0);
             cs.respond("200 OK", "application/json",
                        "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":" + json::quote(info.name) + "," + mem + ",\"kv_mode\":\"" +
-                       kv_mode_name(eng.kv_mode) + "\",\"max_seq\":" + std::to_string(eng.max_seq) + "}");
+                       kv_mode_name(eng.kv_mode) + "\",\"max_seq\":" + std::to_string(eng.max_seq) +
+                       ",\"slots\":" + std::to_string(slots.size()) + ",\"busy_slots\":" + std::to_string(counts.active) +
+                       ",\"queued_requests\":" + std::to_string(counts.waiting) + "}");
         } else if (method == "GET" && path == "/v1/models") {
             const std::string ctx = std::to_string(eng.max_seq);
             cs.respond("200 OK", "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\","
-                "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + "}]}");
+                "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + ",\"architecture\":{\"input_modalities\":[\"text\"" +
+                (eng.picture_tokens ? ",\"image\"" : "") + "],\"output_modalities\":[\"text\"]}}]}");
         } else if (method == "POST" && path == "/v1/chat/completions") {
             bool response_started = false;      // the SSE headers are out: an error can only be reported as an event
+            bool gpu_failed = false;
             try {
-                handle_chat_completion(cs, body, response_started);
+                handle_chat_completion(cs, body, response_started, gpu_failed);
             } catch (const std::exception& e) {
                 fprintf(stderr, "[server] request failed: %s\n", e.what());
                 if (response_started) cs.send_all("data: {\"error\":{\"message\":" + json::quote(e.what()) + ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
                 else cs.error("500 Internal Server Error", e.what(), "server_error");
-                if (eng.gpu.lost()) {
-                    fprintf(stderr, "[server] the GPU context is gone and nothing will work until a restart: exiting\n");
-                    std::_Exit(1);
-                }
+            }
+            if (gpu_failed) {
+                fprintf(stderr, "[server] the GPU context is gone and nothing will work until a restart: exiting\n");
+                std::_Exit(1);
             }
         } else {
             cs.respond("404 Not Found", "application/json", "{\"error\":\"not found\"}");
         }
     }
 
-    void handle_chat_completion(Client& cs, const std::string& body, bool& response_started) {
-        // ---- Parse and validate the request (before taking the engine lock) ----
+    // Damaged pictures are to be found before the reply starts. Those of earlier turns come again with every request: they are decoded only if
+    // the prefix cache no longer covers them.
+    const image::Picture& add_picture(image::Album& album, const std::string& url) {
+        image::Picture p = image::Picture::from_url(url, eng.picture_tokens, cache.store ? eng.vision->cache_key() : 0);
+        { std::lock_guard<std::mutex> lock(known_mu); if (known_pictures.count(p.digest)) return album.add(std::move(p)); }
+        p.decode();
+        if (album.pictures.size() >= 8) std::vector<uint8_t>().swap(p.rgb);     // many new ones at once: decode the later ones again when needed
+        std::lock_guard<std::mutex> lock(known_mu);
+        known_pictures.insert(p.digest);
+        return album.add(std::move(p));
+    }
+
+    void handle_chat_completion(Client& cs, const std::string& body, bool& response_started, bool& gpu_failed) {
+        // ---- Parse and validate the request before requesting a slot ----
         json::Value req;
         try {
             req = json::parse(body);
@@ -520,6 +590,8 @@ struct HttpServer {
 
         std::string prompt_str;
         size_t system_end = 0;
+        std::vector<const std::string*> image_urls;
+        if (eng.picture_tokens) opts.images = &image_urls;
         try {
             prompt_str = chat::render(*messages, tools, opts, &system_end);
         } catch (const chat::TemplateError& e) {
@@ -528,7 +600,19 @@ struct HttpServer {
         }
         auto prompt_ids = tok.encode(prompt_str.substr(0, system_end));     // ends with a special token, so the halves do not interact
         const size_t system_ids = prompt_ids.size();
-        for (uint32_t id : tok.encode(prompt_str.substr(system_end))) prompt_ids.push_back(id);
+        image::Album album;
+        try {
+            if (image_urls.size() > MAX_PICTURES) throw image::Error("more than " + std::to_string(MAX_PICTURES) + " images");
+            size_t next_image = 0;
+            for (uint32_t id : tok.encode(prompt_str.substr(system_end))) {
+                if (id != Neutrino2Tokenizer::IMAGE_ID) { prompt_ids.push_back(id); continue; }
+                const image::Picture& p = add_picture(album, *image_urls.at(next_image++));
+                for (int i = 0; i < p.tokens(); ++i) prompt_ids.push_back(p.first_id + (uint32_t)i);
+            }
+        } catch (const image::Error& e) {
+            cs.error("400 Bad Request", e.what());
+            return;
+        }
         if (prompt_ids.empty()) { cs.error("400 Bad Request", "empty prompt"); return; }
         if ((int)prompt_ids.size() >= eng.max_seq) {
             cs.error("400 Bad Request",
@@ -540,25 +624,59 @@ struct HttpServer {
         int room = eng.max_seq - (int)prompt_ids.size();
         int max_tokens = (max_tok_d > 0) ? (int)std::min<double>(max_tok_d, room) : room;
 
-        // Requests wait here for their turn, and give up if the client does.
-        std::unique_lock<std::timed_mutex> lock(mu, std::defer_lock);
-        do { if (cs.closed() || stopping) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
-        if (stopping) return;
-        eng.gpu.make_current();
+        const json::Value* sd = req.find("seed");
+        const bool seeded = sd && sd->is_number();
+        const uint64_t seed = seeded ? (uint64_t)(int64_t)std::clamp(sd->num(), -9e18, 9e18) : 0;
+
+        // The cache compares prompt tokens separately. Streaming, usage and request IDs don't change the reply.
+        uint64_t key = 0;
+        if (cache.store) {
+            StateStore::Hash hash;
+            auto mix = [&](auto x) { hash.update(&x, sizeof(x)); };
+            mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
+            mix(seeded); if (seeded) mix(seed);
+            mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
+            const auto options = ReplyRules::replay_options(req);
+            hash.update(options.data(), options.size());
+            key = hash.finish();
+        }
+
+        // The prefix and reply key are scheduling hints only. PrefixCache still verifies the
+        // checkpoint and picture identity before reusing any state.
+        const auto labels = PrefixCache::picture_labels(prompt_ids, slots.size() > 1 ? &album : nullptr);
+        auto lease = queue.take([&] { return stopping || cs.closed(); }, [&](size_t i) {
+            return slots[i]->affinity({prompt_ids, labels}, key);
+        });
+        if (!lease || stopping) return;
+        auto& cache = *slots[lease.index()];
+        auto& eng = cache.eng;
         // A failed forward may have changed the rings. Only a saved state is trustworthy now.
-        struct DropCacheOnError {
-            Neutrino2Engine& e; std::unique_lock<std::timed_mutex>& lock; int before = std::uncaught_exceptions();
-            ~DropCacheOnError() { if (lock.owns_lock() && std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
-        } drop_cache_on_error{ eng, lock };
+        struct Request {
+            Neutrino2Engine& e; SlotQueue::Lease& lease; bool& failed; int before = std::uncaught_exceptions();
+            void release() { e.album = nullptr; lease.release(); }
+            ~Request() {
+                if (!lease) return;
+                // A cancelled prefill can leave work queued. Don't publish the slot
+                // while a kernel is still reading the old request's buffers.
+                failed = e.gpu.lost();
+                if (failed || std::uncaught_exceptions() > before) e.kv_tokens.clear();
+                release();
+            }
+        } request{ eng, lease, gpu_failed };
+        eng.gpu.make_current();
+        eng.album = &album;
 
         std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
         const std::string created = std::to_string((long long)time(nullptr));
         const std::string chunk_head = "data: {\"id\":\"" + resp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                        created + ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"delta\":";
-        bool client_gone = false;
+        bool client_gone = false, cut = false;
         auto send_event = [&](const std::string& ev) {
-            if (!client_gone && !cs.send_all(ev)) client_gone = true;
+            if (client_gone || cut || cs.send_all(ev)) return;
+            // Shutdown interrupts a write to a client that has paused. It did not leave, so its reply stays
+            // resumable. The event may be half sent: nothing can follow it.
+            (shutdown_requested && !cs.closed() ? cut : client_gone) = true;
         };
 
         if (stream) {
@@ -610,27 +728,7 @@ struct HttpServer {
         };
 
         // ---- Generate ----
-        uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
-        const json::Value* sd = req.find("seed");
-        const bool seeded = sd && sd->is_number();
-        if (seeded) seed = (uint64_t)(int64_t)std::clamp(sd->num(), -9e18, 9e18);
-        std::mt19937 rng((uint32_t)seed);
-
-        // The cache compares prompt tokens separately. Streaming, usage and request IDs don't change the reply.
-        uint64_t key = 0;
-        if (cache.store) {
-            StateStore::Hash hash;
-            auto mix = [&](auto x) { hash.update(&x, sizeof(x)); };
-            mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
-            mix(seeded); if (seeded) mix(seed);
-            mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
-            for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
-                const auto* v = req.find(name);
-                const std::string s = v ? json::dump(*v, true) : "";
-                hash.update(s.c_str(), s.size() + 1);
-            }
-            key = hash.finish();
-        }
+        std::mt19937 rng((uint32_t)(seeded ? seed : std::chrono::steady_clock::now().time_since_epoch().count()));
 
         auto t0 = std::chrono::steady_clock::now();
         size_t reused_toks = 0;
@@ -670,13 +768,13 @@ struct HttpServer {
             if (stopper.hit) { finish = "stop"; break; }
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
             if ((generated & 15) == 0 && cs.closed()) client_gone = true;
-            if (client_gone || stopping) break;
+            if (client_gone || cut || stopping) break;
             if (generated >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
 
             cur_tok = cache.next(dec, cur_tok, max_tokens - generated);
             dec_toks++;
         }
-        if (stopping) {
+        if (stopping || cut) {
             cache.finish(dec, cur_tok, !client_gone && !cs.closed());
             return;
         }
@@ -684,14 +782,15 @@ struct HttpServer {
         emit_text("content", u8_content.push(stopper.flush()));
         emit_text("content", u8_content.flush());
         emit_text("reasoning_content", u8_reasoning.flush());
-        cache.finish(dec, cur_tok, false);
+        cache.finish(dec, cur_tok, cut);
+        request.release();      // let another request use the engine during the final socket write
         if (!calls.empty() && std::string(finish) == "stop") finish = "tool_calls";
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
         double dec_tps = (dec_toks > 0 && dec_ms > 0.1) ? (dec_toks * 1000.0 / dec_ms) : 0.0;
         fprintf(stderr, "[server] %zu prompt tokens (%zu reused) in %.1f s, %d reply tokens at %.1f tok/s, %s\n", prompt_ids.size(), reused_toks,
                 ttft_ms / 1000, generated, dec_tps, client_gone ? "client disconnected" : finish);
-        if (client_gone) return;
+        if (client_gone || cut) return;
 
         std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
                             ",\"completion_tokens\":" + std::to_string(generated) +
@@ -709,7 +808,6 @@ struct HttpServer {
                        ",\"model\":\"neutrino-2\",\"choices\":[],\"usage\":" + usage + "}\n\n";
             }
             fin += "data: [DONE]\n\n";
-            lock.unlock();
             send_event(fin);
         } else {
             std::string msg = "{\"role\":\"assistant\",\"content\":";
@@ -728,7 +826,6 @@ struct HttpServer {
             std::string out = "{\"id\":\"" + resp_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
                               ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"message\":" + msg +
                               ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
-            lock.unlock();      // a slow client must not hold up the next request
             cs.respond("200 OK", "application/json", out);
         }
     }
@@ -736,9 +833,8 @@ struct HttpServer {
     // Save the live conversation for the next start and end the process. A reply that is being generated is cut off.
     void stop() {
         stopping = true;
-        std::unique_lock<std::timed_mutex> lock(mu, std::defer_lock);
         try {
-            if (lock.try_lock_for(std::chrono::seconds(8))) { eng.gpu.make_current(); cache.save_live(); }
+            if (queue.stop(std::chrono::seconds(8))) { eng.gpu.make_current(); cache.save_live(); }
         } catch (const std::exception& e) {
             fprintf(stderr, "[server] could not save the conversation: %s\n", e.what());
         }
@@ -776,7 +872,7 @@ struct HttpServer {
         listen(srv, 16);
 
         printf("\n================================================================\n");
-        printf("  Neutrino-2 Pascal Server Ready!\n");
+        printf("  Neutrino-2 %s Server Ready!\n", n2_launch::Edition);
         printf("  Web Chat UI : http://127.0.0.1:%d/\n", port);
         printf("  OpenAI API  : http://127.0.0.1:%d/v1/chat/completions\n", port);
         printf("  Press Ctrl+C to stop.\n");
@@ -801,7 +897,20 @@ struct HttpServer {
 #endif
         }
 
-        while (true) {
+        while (!shutdown_requested) {
+            if (slots.size() > 1) {
+                // Check the stop flag even when no client is connecting.
+#ifdef _WIN32
+                fd_set fds;
+                FD_ZERO(&fds);
+                FD_SET(srv, &fds);
+                timeval timeout = { 0, 100000 };
+                if (select((int)srv + 1, &fds, nullptr, nullptr, &timeout) <= 0) continue;
+#else
+                pollfd fd{ srv, POLLIN, 0 };
+                if (poll(&fd, 1, 100) <= 0) continue;
+#endif
+            }
             NetSocket cs = accept(srv, nullptr, nullptr);
             if (cs == BAD_SOCKET) {     // out of descriptors, for example
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -823,7 +932,8 @@ struct HttpServer {
                 std::thread([this, cs] {
                     try {
                         Client client(cs);
-                        handle_client(client);
+                        if (slots.size() > 1) client.allow_stop();
+                        if (!stopping) handle_client(client);
                     } catch (const std::exception& e) {
                         fprintf(stderr, "[server] connection dropped: %s\n", e.what());
                     }
@@ -834,5 +944,17 @@ struct HttpServer {
                 --clients;
             }
         }
+        close_net_socket(srv);
+        stopping = true;
+        while (!queue.stop(std::chrono::seconds(5))) fprintf(stderr, "[server] waiting for active slots\n");
+        while (clients.load() != 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        eng.gpu.make_current();
+        for (const auto& c : slots) if (c->store) {
+            // A failed save must not cost the other slots theirs.
+            try { c->save_live(); }
+            catch (const std::exception& e) { fprintf(stderr, "[server] could not save the conversation: %s\n", e.what()); }
+        }
+        printf("[server] All slots drained.\n");
+        fflush(stdout);
     }
 };

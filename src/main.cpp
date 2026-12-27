@@ -2,15 +2,21 @@
 #include "bpe_tokenizer.h"
 #include "hf_downloader.h"
 #include "http_server.h"
+#include "cache_lock.h"
+#include "console_stop.h"
+#include "state_store.h"
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
@@ -63,7 +69,8 @@ static int int_arg(const std::string& option, const char* text) {
 
 static void print_banner() {
     printf("================================================================\n");
-    printf("  Neutrino-2 Pascal Edition v%s (GTX 1060 6GB Mobile Optimized)\n", APP_VERSION);
+    printf("  Neutrino-2 %s Edition v%s (%s)\n", n2_launch::Edition, APP_VERSION,
+           BLACKWELL ? "RTX 50 series, sm_120" : POLARIS ? "Radeon RX 580 2048SP, gfx803" : "GTX 1060 6GB Mobile Optimized");
     printf("  Powered by Neutrino, Fermion Research\n");
     printf("================================================================\n");
 }
@@ -77,29 +84,59 @@ static void print_help() {
         "  --cli                  Interactive streaming terminal chat\n"
         "  --prompt \"<text>\"      Run a single prompt and exit\n"
         "  --bench                Run prefill, decode & long-context benchmark\n"
+        "  --bench-runs <N>       Repeat --bench after one load and warm-up (default: 1)\n"
+        "  --bench-text <file>    Use text from a file for --bench (requires tokenizer.json)\n"
         "  --download             Download neutrino-2-mac.weights (4.51 GiB) and exit\n"
         "  --encode \"<text>\"      Encode text with tokenizer and print token IDs\n\n"
         "Hardware & Memory Options:\n"
-        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8)\n"
         "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
         "                         contexts at nearly q4 size, with far less drift\n"
-        "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
-        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
+#ifdef N2_BLACKWELL
+        "  --ctx <N>              Per-slot context length (default: 131072 for one or two slots,\n"
+        "                         65536 for three or four, 32768 for five to eight)\n"
+#elif defined(N2_POLARIS)
+        "  --ctx <N>              Default 131072 (fp16 65536), or with --slots > 1, 8192 (q4/q8q4 16384, fp16 4096)\n"
+#else
+        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4/q8q4, 4096 for fp16)\n"
+#endif
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
         "                         Same output, faster; takes ~200 MiB of VRAM\n"
-        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
+        "  --vision <path>        Read pictures, with the encoder of Inkling-2-Mini (tools/fetch_vision.py gets it).\n"
+        "                         It takes no VRAM: its weights are copied from the file when a picture arrives\n"
+        "  --image-tokens <N>     Scale pictures down to this many tokens of 40 x 40 pixels (default: 1024)\n"
+#ifdef N2_BLACKWELL
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 1024, less if VRAM is tight)\n"
+#else
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
+        "                         up to 1024 while buffers for K/V in RAM are idle)\n"
+#endif
+#if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
+        "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
+        "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
-        "  --device <idx>         CUDA GPU index (default: 0)\n"
-        "  --no-graph             Disable CUDA Graph capture\n\n"
+        "  --device <idx>         GPU index (default: 0)\n"
+        "  --no-graph             Disable GPU graph capture\n\n"
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
+#if defined(N2_BLACKWELL) || defined(N2_POLARIS)
+        "  --slots <N>            1-8 independent server requests sharing GPU weights (default: 1)\n"
+        "                         --ctx and --checkpoints are per slot. All slots must fit in VRAM.\n"
+#endif
         "  --no-browser           Do not auto-open browser on --serve\n"
         "  --cache-dir <dir>      Save conversations and progress on disk. Retry the same request after a server\n"
         "                         failure to resume an unfinished reply (files contain unencrypted tokens)\n"
         "  --cache-size <MiB>     Limit for --cache-dir; the least recently used files go first (default: 4096)\n"
-        "  --checkpoints <n>      Points in RAM that the server can go back to in the live conversation (default: 3)\n"
+#if defined(N2_BLACKWELL) || defined(N2_POLARIS)
+        "                         Slots share it equally. Files from runs with other --slots count too\n"
+#endif
+        "  --checkpoints <n>      In-memory checkpoints per live conversation (default: 3)\n"
+#ifdef N2_BLACKWELL
+        "  --host-checkpoints     Keep checkpoints in system RAM even if there is spare VRAM\n"
+#endif
         "  --effort <level>       Thinking effort: none|minimal|low|medium|high|xhigh|max (default: medium)\n"
         "  --temp <f>             Sampling temperature (default: 0.6; 0 = greedy)\n"
         "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
@@ -163,62 +200,120 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
     out_tps = (out_ntoks > 0 && dec_ms > 0.1) ? (out_ntoks * 1000.0 / dec_ms) : 0.0;
 }
 
-static void run_bench(Neutrino2Engine& eng) {
-    printf("\n================ Neutrino-2 Pascal Benchmark ================\n");
-    // 1. Warmup & capture CUDA graphs
-    eng.reset_cache();
-    uint32_t tok = eng.prefill({ 200002, 200004 }, nullptr, false);
-    for (int i = 0; i < 6; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-
-    // 2. Prefill 128 tokens
-    eng.reset_cache();
-    std::vector<uint32_t> p128(128, 3575);
-    p128[0] = 200001; p128[1] = 200004;
-    auto tp0 = std::chrono::steady_clock::now();
-    tok = eng.prefill(p128, nullptr, false);
-    double pf128_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-
-    // 3. Short-context decode (64 tokens @ pos 128..192)
-    auto td0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 64; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-    double dec64_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-    double dec_tps = 64.0 * 1000.0 / dec64_ms;
-
-    // 4. Long-context prefill (2049 tokens if ctx >= 2200) and decode (32 tokens after it)
-    double long_tps = 0.0, pf2k_ms = 0.0;
-    if (eng.max_seq >= 2200) {
-        std::vector<uint32_t> p2k(2049, 3575);
-        p2k[0] = 200001; p2k[1] = 200004;
-        auto tl = std::chrono::steady_clock::now();
-        tok = eng.prefill(p2k, nullptr, false);
-        pf2k_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl).count();
-        auto tl0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 32; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-        double dl_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
-        long_tps = 32.0 * 1000.0 / dl_ms;
+static std::vector<uint32_t> bench_ids(const std::string& path, const std::string& tok_path, int ctx) {
+    const size_t count = ctx > 0 && ctx < 2200 ? 128 : 2049;   // all default contexts fit both prompts
+    std::vector<uint32_t> ids{ 200001, 200004 };
+    if (path.empty()) {
+        ids.resize(count, 3575);
+        return ids;
     }
+    if (tok_path.empty()) throw std::runtime_error("--bench-text requires tokenizer.json (use --tokenizer)");
+    std::ifstream in(path, std::ios::binary);
+    std::string text, line;
+    while (std::getline(in, line)) {
+        if (!in.eof() && !line.empty() && line.back() == '\r') line.pop_back();
+        text += line;
+        if (!in.eof()) text += '\n';
+    }
+    if (!in.eof() || in.bad()) throw std::runtime_error("cannot read --bench-text file: " + path);
+    Neutrino2Tokenizer tok;
+    tok.load(tok_path, true);
+    const auto tokens = tok.encode(chat::literal(std::move(text)));
+    const size_t needed = count - ids.size();
+    if (tokens.size() < needed)
+        throw std::runtime_error("--bench-text needs at least " + std::to_string(needed) +
+                                 " text tokens, got " + std::to_string(tokens.size()));
+    ids.insert(ids.end(), tokens.begin(), tokens.begin() + needed);
+    for (size_t n : { 128, 2049 }) {
+        if (n > ids.size()) break;
+        StateStore::Hash hash;
+        hash.update(ids.data(), n * sizeof(uint32_t));
+        printf("[bench] Text prompt %zu tokens, ID hash %016llx\n", n, (unsigned long long)hash.finish());
+    }
+    return ids;
+}
 
+struct BenchTimes {
+    double prefill_ms, decode_ms;
+    size_t graphs;
+};
+
+// Token 0 is the prefill result. Keep every greedy choice and compare outside the timed loops.
+template<size_t N>
+static BenchTimes bench_prompt(Neutrino2Engine& eng, const std::vector<uint32_t>& prompt,
+                               int run, std::array<uint32_t, N>& first) {
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::duration<double, std::milli>;
+    std::array<uint32_t, N> ids;
+    const auto p0 = Clock::now();
+    ids[0] = eng.prefill(prompt, nullptr, false);  // no prefix reuse, resets KV and short convolutions
+    const double prefill_ms = Millis(Clock::now() - p0).count();
+
+    const size_t before = eng.decode_graph_launches();
+    const auto d0 = Clock::now();
+    for (size_t i = 1; i < N; ++i) ids[i] = eng.forward_1tok(ids[i - 1], true, nullptr);
+    const double decode_ms = Millis(Clock::now() - d0).count();
+
+    if (run == 1) first = ids;
+    else for (size_t i = 0; i < N; ++i) {
+        if (ids[i] != first[i])
+            throw std::runtime_error("benchmark run " + std::to_string(run) + ", " + std::to_string(prompt.size()) +
+                "-token prompt, greedy token " + std::to_string(i) + " (0 = prefill): expected " +
+                std::to_string(first[i]) + " from run 1, got " + std::to_string(ids[i]));
+    }
+    return { prefill_ms, decode_ms, eng.decode_graph_launches() - before };
+}
+
+static void print_bench(const Neutrino2Engine& eng, BenchTimes short_run, BenchTimes long_run) {
+    const auto [pf128_ms, dec64_ms, short_graphs] = short_run;
+    const auto [pf2k_ms, dl_ms, long_graphs] = long_run;
+    const double dec_tps = 64.0 * 1000.0 / dec64_ms;
+    const double long_tps = dl_ms > 0.0 ? 32.0 * 1000.0 / dl_ms : 0.0;
     double gtx1060_scale = (eng.gpu.info.est_bw_gbs > 10.0) ? (192.0 / eng.gpu.info.est_bw_gbs) : 1.0;
-    bool is_pascal_1060 = (eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
+    bool estimate = !POLARIS && !BLACKWELL && !(eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
 
-    printf("  GPU              : %s (sm_%d%d, %d SMs, ~%.0f GB/s)\n",
-           eng.gpu.info.name.c_str(), eng.gpu.info.cc_major, eng.gpu.info.cc_minor,
-           eng.gpu.info.sm_count, eng.gpu.info.est_bw_gbs);
+    printf("  GPU              : %s (%s, %d %s, ~%.0f GB/s)\n",
+           eng.gpu.info.name.c_str(), eng.gpu.info.arch().c_str(), eng.gpu.info.sm_count,
+           POLARIS ? "CUs" : "SMs", eng.gpu.info.est_bw_gbs);
     printf("  VRAM Peak        : %.1f MiB (Weights=%.1f, KV=%.1f, Scratch=%.1f)\n",
            eng.gpu.vram_peak / 1048576.0, eng.W.gpu_weight_bytes / 1048576.0,
            eng.kv_bytes_total / 1048576.0, eng.scratch_bytes_total / 1048576.0);
-    printf("  CUDA Graphs      : %s\n", (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ENABLED (native)" : "disabled");
+    printf("  Decode via graph : %zu/64 short", short_graphs);
+    if (pf2k_ms > 0.0) printf(", %zu/32 long", long_graphs);
+    printf("\n");
     printf("  Prefill (128 tok): %.1f ms  (%.1f tok/s)\n", pf128_ms, 128.0 * 1000.0 / pf128_ms);
     if (pf2k_ms > 0.0) printf("  Prefill (2K tok) : %.1f ms  (%.1f tok/s)\n", pf2k_ms, 2049.0 * 1000.0 / pf2k_ms);
     printf("  Decode (pos 128) : %.2f ms/tok  (%.1f tok/s)", dec64_ms / 64.0, dec_tps);
-    if (!is_pascal_1060) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", dec_tps * gtx1060_scale);
+    if (estimate) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", dec_tps * gtx1060_scale);
     printf("\n");
     if (long_tps > 0.0) {
         printf("  Decode (pos 2048): %.2f ms/tok  (%.1f tok/s)", 1000.0 / long_tps, long_tps);
-        if (!is_pascal_1060) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", long_tps * gtx1060_scale);
+        if (estimate) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", long_tps * gtx1060_scale);
         printf("\n");
     }
     printf("=============================================================\n");
+}
+
+static void run_bench(Neutrino2Engine& eng, int runs, const std::vector<uint32_t>& prompt) {
+    const std::vector<uint32_t> p128(prompt.begin(), prompt.begin() + 128);
+    const bool have_long = prompt.size() > p128.size();
+    std::array<uint32_t, 1 + 64> short_ids{};
+    std::array<uint32_t, 1 + 32> long_ids{};
+    eng.kv_tokens.reserve(prompt.size() + (have_long ? 32 : 64));
+
+    // Warm up and capture decode graphs once.
+    uint32_t tok = eng.prefill({ 200002, 200004 }, nullptr, false);
+    for (int i = 0; i < 6; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+    if (eng.draft_on) printf("[bench] Drafter loaded. Decode is still plain greedy, without speculation.\n");
+    for (int run = 1; run <= runs; ++run) {
+        printf("[bench] Run %d/%d, greedy decode after 128%s prompt tokens\n", run, runs, have_long ? " and 2049" : "");
+        printf("\n================ Neutrino-2 %s Benchmark ================\n", n2_launch::Edition);
+        const auto short_run = bench_prompt(eng, p128, run, short_ids);
+        BenchTimes long_run{};
+        if (have_long) long_run = bench_prompt(eng, prompt, run, long_ids);
+        print_bench(eng, short_run, long_run);
+        fflush(stdout);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -233,19 +328,25 @@ int main(int argc, char** argv) {
 
     try {
         std::string mode = "serve";
+        int bench_runs = 0;
+        std::string bench_text;
         std::string weights_path, tok_path, single_prompt, encode_text;
-        std::string kv_str = "q8", draft_path;
+        std::string kv_str = "q8", draft_path, vision_path;
+        int image_tokens = 1024;
+        int int8_passes = 0;
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = 256, kv_vram_rows = -1;
+        int prefill_chunk = BLACKWELL ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
+        int slots = 1;
         bool open_browser = true;
         bool auto_download = false;
         bool verify_sha = false;
         std::string cache_dir;
         int checkpoints = 3, cache_mib = 4096;
+        bool host_checkpoints = !BLACKWELL;
         bool no_graph = false;
         float temp = 0.6f, top_p = 0.95f;
         int top_k = 64, max_tokens = 0;     // 0: 2048 in the terminal, what the context has room for in the server
@@ -257,6 +358,14 @@ int main(int argc, char** argv) {
             else if (a == "--serve") mode = "serve";
             else if (a == "--cli") mode = "cli";
             else if (a == "--bench") mode = "bench";
+            else if (a == "--bench-runs" && i + 1 < argc) {
+                bench_runs = int_arg(a, argv[++i]);
+                if (bench_runs < 1) throw std::runtime_error("--bench-runs must be at least 1");
+            }
+            else if (a == "--bench-text" && i + 1 < argc) {
+                bench_text = argv[++i];
+                if (bench_text.empty()) throw std::runtime_error("--bench-text needs a file path");
+            }
             else if (a == "--download") { mode = "download"; auto_download = true; }
             else if (a == "--prompt" && i + 1 < argc) { mode = "prompt"; single_prompt = argv[++i]; }
             else if (a == "--encode" && i + 1 < argc) { mode = "encode"; encode_text = argv[++i]; }
@@ -264,15 +373,20 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
+            else if (a == "--vision" && i + 1 < argc) vision_path = argv[++i];
+            else if (a == "--image-tokens" && i + 1 < argc) image_tokens = int_arg(a, argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
-            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--int8-passes" && i + 1 < argc) int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
+            else if (a == "--slots" && i + 1 < argc) slots = int_arg(a, argv[++i]);
             else if (a == "--cache-dir" && i + 1 < argc) cache_dir = argv[++i];
             else if (a == "--cache-size" && i + 1 < argc) cache_mib = int_arg(a, argv[++i]);
             else if (a == "--checkpoints" && i + 1 < argc) checkpoints = int_arg(a, argv[++i]);
+            else if (a == "--host-checkpoints") host_checkpoints = true;
             else if (a == "--no-browser") open_browser = false;
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--verify-sha256") verify_sha = true;
@@ -286,10 +400,19 @@ int main(int argc, char** argv) {
         if (effort == "off" || effort == "0") effort = "none";
         if (double level; !chat::effort_from_key(effort, level)) throw std::runtime_error("unknown --effort '" + effort + "' (see --help)");
         if (port < 1 || port > 65535) throw std::runtime_error("--port must be 1-65535");
+        if (slots < 1 || slots > CacheTotal::MAX_SLOTS) throw std::runtime_error("--slots must be 1-8");
+        if (slots > 1) {
+            if (!BLACKWELL && !POLARIS) throw std::runtime_error("multiple slots require the Blackwell or Polaris build");
+            if (mode != "serve") throw std::runtime_error("multiple slots require --serve");
+            if (kv_vram_rows > 0) throw std::runtime_error("multiple slots require resident KV, omit --kv-vram-ctx");
+        }
         if (checkpoints < 0 || checkpoints > 64) throw std::runtime_error("--checkpoints must be 0-64");
         if (cache_mib < 0) throw std::runtime_error("--cache-size must be 0 or more");
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
+        if (image_tokens < 1) throw std::runtime_error("--image-tokens must be at least 1");
         if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
+        if (bench_runs && mode != "bench") throw std::runtime_error("--bench-runs requires --bench");
+        if (!bench_text.empty() && mode != "bench") throw std::runtime_error("--bench-text requires --bench");
 
         fs::path exe_dir(get_exe_dir());
 #ifdef _WIN32
@@ -320,6 +443,8 @@ int main(int argc, char** argv) {
         }
 
         print_banner();
+        std::vector<uint32_t> bench_prompt_ids;
+        if (mode == "bench") bench_prompt_ids = bench_ids(bench_text, tok_path, ctx);
 
         // Locate or auto-download neutrino-2-mac.weights
         std::string default_dl_path = (exe_dir / "models" / "neutrino-2-mac.weights").string();
@@ -369,34 +494,86 @@ int main(int argc, char** argv) {
             if (mode == "download") return 0;
         }
 
-        // Resolve KV mode & sensible default context length for GTX 1060 6GB
+        // The 8 GiB Polaris card has room for the full Q8 context.
         KvMode kv = KV_Q8;
         if (!parse_kv_mode(kv_str, kv)) throw std::runtime_error("unknown --kv '" + kv_str + "' (use fp16, q8, q8q4 or q4)");
         if (ctx <= 0) {
-            ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
+            if (BLACKWELL) ctx = slots <= 2 ? 131072 : slots <= 4 ? 65536 : 32768;
+            else if (POLARIS && slots > 1) ctx = kv == KV_FP16 ? 4096 : kv == KV_Q8 ? 8192 : 16384;
+            else if (POLARIS) ctx = kv == KV_FP16 ? 65536 : 131072;
+            else ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
+
+        // Before the GPU is touched: a second server would not find room there. Released last, after every save.
+        std::unique_ptr<CacheLock> cache_lock;
+        if (mode == "serve" && !cache_dir.empty()) cache_lock = std::make_unique<CacheLock>(cache_dir);
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
-        eng.prefill_chunk = prefill_chunk;
+        eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
+        if (!vision_path.empty()) eng.min_chunk = eng.min_vision_chunk(image_tokens);    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
+        eng.int8_passes = int8_passes;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
-        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
+        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, CUDA Graphs %s)\n",
+        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
-               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
+               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
 
-        if (!draft_path.empty()) eng.load_drafter(draft_path);
-        eng.warm_up();
+        if (eng.int8_count()) printf("[startup] Experimental INT8 attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
+
+        // Initialize and capture on one thread before publishing the listener.
+        // Extra sessions must drain before the first engine destroys the context.
+        std::vector<std::unique_ptr<Neutrino2Engine>> extra;
+        std::vector<CUdeviceptr> checkpoint_arenas;
+        uint64_t checkpoint_bytes = 0;
+        uint64_t resident = 0, pinned = 0;
         size_t free_vram = 0, total_vram = 0;
-        eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
+        auto check_vram = [&] {
+            eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
+            if (slots > 1 && free_vram < Neutrino2Engine::SLOT_HEADROOM)
+                throw std::runtime_error("less than 2 GiB free after slot warmup. Reduce --ctx or --slots.");
+        };
+        auto warm = [&](Neutrino2Engine& session) {
+            if (!draft_path.empty()) {
+                if (&session == &eng) session.load_drafter(draft_path);
+                else session.attach_drafter(eng.draft);
+            }
+            if (!vision_path.empty()) session.load_vision(vision_path, image_tokens);
+            // Prefer the requested model, context and scratch to checkpoints.
+            // Reserve the same number of snapshots for every slot, or use
+            // host RAM for all of them. Leave room for the driver and desktop.
+            if (&session == &eng && mode == "serve" && checkpoints && !host_checkpoints &&
+                !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
+                const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
+                const uint64_t free = eng.gpu.info.free_vram;
+                const uint64_t reserved = (slots - 1) * eng.attached_budget() +
+                    Neutrino2Engine::SLOT_HEADROOM + slots * (96ULL << 20);
+                const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
+                if (eng.gpu.vram_allocated + slots * wanted <= cap) checkpoint_bytes = wanted;
+            }
+            checkpoint_arenas.push_back(checkpoint_bytes ? session.gpu.alloc(checkpoint_bytes, "checkpoints") : 0);
+            session.warm_up(mode == "bench");
+            resident += session.gpu.vram_allocated;
+            pinned += session.gpu.host_pinned_allocated;
+            check_vram();
+        };
+        warm(eng);
+        for (int i = 1; i < slots; ++i) {
+            auto next = std::make_unique<Neutrino2Engine>();
+            next->use_cuda_graphs = eng.use_cuda_graphs;
+            next->int8_passes = eng.int8_passes;
+            next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.attached_budget() + checkpoint_bytes);
+            warm(*next);
+            extra.push_back(std::move(next));
+        }
         printf("[startup] Warmed up. Memory use is final: %.0f MiB of VRAM (%.0f MiB left free), %.0f MiB of pinned RAM\n",
-               eng.gpu.vram_allocated / 1048576.0, free_vram / 1048576.0, eng.gpu.host_pinned_allocated / 1048576.0);
+               resident / 1048576.0, free_vram / 1048576.0, pinned / 1048576.0);
 
         if (mode == "bench") {
-            run_bench(eng);
+            run_bench(eng, bench_runs ? bench_runs : 1, bench_prompt_ids);
             return 0;
         }
 
@@ -458,16 +635,36 @@ int main(int argc, char** argv) {
         }
 
         // Default: Web Chat UI + OpenAI API server
-        PrefixCache cache(eng, checkpoints);
-        printf("[cache] %d checkpoints of %.0f MiB in RAM\n", checkpoints, checkpoints ? cache.points[0].data.size() / 1048576.0 : 0.0);
-        if (!cache_dir.empty()) {
-            cache.open(cache_dir, (uint64_t)cache_mib << 20, weights_path, draft_path);
-            printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),
-                   cache.store->total_bytes() / 1e9, ((uint64_t)cache_mib << 20) / 1e9);
+        std::unique_ptr<CacheTotal> cache_total;
+        std::vector<std::unique_ptr<PrefixCache>> caches;
+        for (int i = 0; i < slots; ++i) {
+            auto& cache = *caches.emplace_back(std::make_unique<PrefixCache>(i ? *extra[i - 1] : eng, checkpoints, checkpoint_arenas[i]));
+            printf("[cache] slot %d/%d: %d checkpoints of %.0f MiB in %s\n", i + 1, slots, checkpoints,
+                   cache.point_bytes / 1048576.0, checkpoint_bytes ? "VRAM" : "RAM");
+            if (!cache_dir.empty()) {
+                // A StateStore owns its directory and eviction list exclusively.
+                const auto dir = slots == 1 ? cache_dir : CacheTotal::slot_dir(cache_dir, i);
+                const auto budget = ((uint64_t)cache_mib << 20) / slots;
+                cache.open(dir, budget);
+                printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), dir.c_str(),
+                       cache.store->total_bytes() / 1e9, budget / 1e9);
+            }
         }
-        HttpServer srv{ eng, tok, cache };
-#ifdef _WIN32
         if (!cache_dir.empty()) {
+            std::vector<StateStore*> stores;
+            for (const auto& c : caches) stores.push_back(c->store.get());
+            cache_total = std::make_unique<CacheTotal>(cache_dir, stores, (uint64_t)cache_mib << 20);
+            if (cache_total->old_states())
+                printf("[cache] kept %zu states of other --slots settings (%.1f GB) until their space is needed\n",
+                       cache_total->old_states(), cache_total->old_bytes() / 1e9);
+        }
+        if (POLARIS && slots > 1) check_vram();   // the cache copy streams are now live
+        HttpServer srv(tok, caches, resident);
+#ifdef _WIN32
+        if (slots > 1) {
+            if (!SetConsoleCtrlHandler(console_stop<HttpServer::shutdown_requested>, TRUE))
+                throw std::runtime_error("cannot install the server stop handler");
+        } else if (!cache_dir.empty()) {
             static HttpServer& active = srv;    // Windows runs console handlers on a separate thread.
             SetConsoleCtrlHandler([](DWORD) -> BOOL {
                 if (active.stopping) return FALSE;
@@ -477,7 +674,13 @@ int main(int argc, char** argv) {
         }
 #else
         static int wake[2];
-        if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
+        if (slots > 1) {
+            static_assert(std::atomic<bool>::is_always_lock_free);
+            struct sigaction sa = {};
+            sa.sa_handler = [](int) { HttpServer::shutdown_requested.store(true); };
+            sa.sa_flags = SA_RESETHAND;
+            for (int sig : { SIGINT, SIGTERM }) sigaction(sig, &sa, nullptr);
+        } else if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
             struct sigaction sa = {};
             sa.sa_handler = [](int) { [[maybe_unused]] const auto n = write(wake[1], "", 1); };
             sa.sa_flags = SA_RESETHAND | SA_RESTART;
