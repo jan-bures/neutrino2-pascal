@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end checks of the OpenAI-compatible server: tool calls (plain and streamed), a tool round trip
-with prefix-cache reuse, stop sequences, usage chunks, content arrays, error responses and badly behaved clients.
+with prefix-cache reuse, stop sequences, usage chunks, content arrays, pictures, error responses and badly behaved clients.
 
 Usage: tools/api_test.py [BASE_URL]   (default http://127.0.0.1:8080)   -- needs only the standard library.
 """
-import json, socket, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, json, socket, struct, sys, time, urllib.error, urllib.parse, urllib.request, zlib
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8080").rstrip("/")
 TOOLS = [{"type": "function", "function": {
@@ -50,6 +50,11 @@ check(models["data"][0].get("context_length", 0) > 0, f"/v1/models context_lengt
 r = chat(messages=[{"role": "user", "content": "What is 17 times 23? Reply with the number only."}], reasoning_effort="none")
 check("391" in (r["choices"][0]["message"]["content"] or ""), f"plain answer: {r['choices'][0]['message']['content']!r}")
 check(r["choices"][0]["finish_reason"] == "stop", "finish_reason stop")
+
+# Only the default system message matches this unrelated, fresh user turn.
+probe = chat(messages=[{"role": "user", "content": str(time.time_ns())}], reasoning_effort="none", max_tokens=1)
+system_tokens = probe["usage"]["prompt_tokens_details"]["cached_tokens"]
+check(0 < system_tokens < probe["usage"]["prompt_tokens"] - 1, f"default system prefix: {system_tokens} tokens")
 
 ask = [{"role": "user", "content": "What's the weather in Paris right now? Use celsius."}]
 r = chat(messages=ask, tools=TOOLS, reasoning_effort="low")
@@ -108,7 +113,28 @@ check(status == 400 and json.loads(text)["error"].get("code") == "context_length
 status, text = post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "turbo"})
 check(status == 400, f"unknown effort -> {status}")
 status, text = post({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
-check(status == 400 and "image" in text, f"image -> {status}")
+check(status == 400 and ("image" in text or "picture" in text), f"image without data -> {status}")
+
+if "image" in models["data"][0]["architecture"]["input_modalities"]:
+    def png(color, side=200):
+        chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        rows = zlib.compress((b"\0" + bytes(color) * side) * side)
+        raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + chunk(b"IDAT", rows) + chunk(b"IEND", b"")
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode()}}
+
+    question = {"type": "text", "text": "Which colour fills this picture? Answer in one word."}
+    cached = []
+    for name, color in (("red", (230, 20, 20)), ("blue", (20, 40, 230)), ("blue", (20, 40, 230))):    # same size: only the pixels tell them apart
+        r = chat(messages=[{"role": "user", "content": [png(color), question]}], reasoning_effort="none", temperature=0, max_tokens=20)
+        cached.append(r["usage"]["prompt_tokens_details"]["cached_tokens"])
+        check(name in (r["choices"][0]["message"]["content"] or "").lower(), f"a {name} picture: {r['choices'][0]['message']['content']!r} ({r['usage']})")
+    check(cached[1] <= system_tokens and cached[2] == r["usage"]["prompt_tokens"] - 1,
+          f"the same picture again is reused, another one is not: {cached}")
+    r = chat(messages=[{"role": "user", "content": "Look at the page."},
+                       {"role": "assistant", "content": "", "tool_calls": [{"id": "s", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]},
+                       {"role": "tool", "tool_call_id": "s", "content": [png((20, 180, 40)), {"type": "text", "text": "Screenshot taken."}]},
+                       {"role": "user", "content": "Which colour fills the screenshot? Answer in one word."}], reasoning_effort="none", temperature=0, max_tokens=20)
+    check("green" in (r["choices"][0]["message"]["content"] or "").lower(), f"a picture in a tool result: {r['choices'][0]['message']['content']!r}")
 
 # ---- Replies that must follow rules ----
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["city", "continent", "rivers", "population"], "properties": {
@@ -184,16 +210,37 @@ check(" 200 " in raw(request([], method="GET", path="/health?x=1")), "query stri
 
 # A client that leaves while a long prompt is read must not keep the server busy, and what was read is kept.
 words = " ".join(f"item{i}" for i in range(min(1500, models["data"][0]["context_length"] // 4)))
-long_chat = {"messages": [{"role": "user", "content": words + "\nReply with OK."}], "reasoning_effort": "none", "max_tokens": 3, "temperature": 0}
-url = urllib.parse.urlparse(BASE)
-gone = socket.create_connection((url.hostname, url.port or 80))
-gone.sendall(request(["Content-Type: application/json"], json.dumps(long_chat).encode()))
-time.sleep(6)
-gone.close()
+long_chat = {"messages": [{"role": "user", "content": f"Run {time.time_ns()}\n" + words + "\nReply with OK."}], "reasoning_effort": "none", "max_tokens": 3, "temperature": 0}
+# The initial event is sent once this request owns a slot, before reading
+# the prompt. Disconnect during the first batch even on a fast GPU.
+req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps({**long_chat, "stream": True}).encode(),
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=30) as gone:
+    first = gone.readline()
+    assert first.startswith(b"data: ") and json.loads(first[6:])["choices"][0]["delta"]["role"] == "assistant", first
+    time.sleep(0.1)
+# Another slot can start a retry while the first is still finishing a
+# prefill chunk. Test reuse once the partial prompt is available to it.
+deadline = time.monotonic() + 30
+while True:
+    status = json.loads(urllib.request.urlopen(BASE + "/health", timeout=30).read())
+    if not status.get("busy_slots", 0):
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError("the abandoned request did not release its slot")
+    time.sleep(0.05)
 r = chat(**long_chat)
 usage = r["usage"]
 cached = usage["prompt_tokens_details"]["cached_tokens"]
-check(0 < cached < usage["prompt_tokens"], f"a repeated request goes on where the abandoned one stopped: {cached} of {usage['prompt_tokens']} tokens")
+# A completed request can reuse all but its final token. Prompt batches
+# hold at most 1,024 tokens, so only require partial progress when a
+# second batch was necessary even after restoring the system message.
+last = usage["prompt_tokens"] - 1
+if last > system_tokens + 1024:
+    check(system_tokens < cached < last,
+          f"a repeated request goes on where the abandoned one stopped: {cached} of {last + 1} tokens")
+else:
+    check(system_tokens < cached <= last, f"retry reuses {cached} user and system tokens in a short prompt")
 
 system = {"role": "system", "content": "You are Neutrino-2. Words to remember: " + words[:len(words) // 3]}
 for text in ("Reply with OK.", "Reply with YES."):
